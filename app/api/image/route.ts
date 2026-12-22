@@ -1,79 +1,84 @@
+import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
+import { generateText } from "ai";
+
 export const maxDuration = 60;
 
-const ARABIC = /[\u0600-\u06FF]/;
+const GEMINI_IMAGE_MODEL = "gemini-2.5-flash-image"; // "Nano Banana"
 
-/**
- * Pollinations understands English prompts far better than Arabic ones.
- * If the prompt is Arabic, turn it into a detailed English image prompt first,
- * using the same OpenRouter key already configured for chat.
- */
-async function toEnglishPrompt(prompt: string): Promise<string> {
-  const key = process.env.OPENROUTER_API_KEY;
-  if (!key || !ARABIC.test(prompt)) return prompt;
+const openrouter = createOpenAICompatible({
+  name: "openrouter",
+  baseURL: "https://openrouter.ai/api/v1",
+  apiKey: process.env.OPENROUTER_API_KEY,
+});
 
-  try {
-    const res = await fetch("https://openrouter.ai/api/v1/chat/completions", {
+/** Nano Banana (Gemini image model): best quality and understands Arabic. */
+async function generateWithGemini(prompt: string, key: string) {
+  const res = await fetch(
+    `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_IMAGE_MODEL}:generateContent`,
+    {
       method: "POST",
-      headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
-      body: JSON.stringify({
-        model: process.env.OPENROUTER_MODEL ?? "openrouter/free",
-        messages: [
-          {
-            role: "system",
-            content:
-              "Convert the user's request into one concise, vivid English image-generation prompt that keeps every subject the user mentioned. Output only the prompt, with no quotes or explanations.",
-          },
-          { role: "user", content: prompt },
-        ],
-      }),
-      signal: AbortSignal.timeout(20_000),
+      headers: { "Content-Type": "application/json", "x-goog-api-key": key },
+      body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }] }),
+      signal: AbortSignal.timeout(55_000),
+    },
+  );
+  const data = (await res.json()) as {
+    error?: { message?: string };
+    candidates?: { content?: { parts?: { inlineData?: { mimeType: string; data: string } }[] } }[];
+  };
+  if (!res.ok) throw new Error(data.error?.message ?? `Gemini error ${res.status}`);
+
+  const inline = data.candidates?.[0]?.content?.parts?.find((p) => p.inlineData)?.inlineData;
+  if (!inline) throw new Error("The model returned no image.");
+  return { mediaType: inline.mimeType, dataUrl: `data:${inline.mimeType};base64,${inline.data}` };
+}
+
+/** Free fallback: translate the prompt to English first, since Pollinations handles English best. */
+async function translateToEnglish(prompt: string): Promise<string> {
+  if (!process.env.OPENROUTER_API_KEY) return prompt;
+  try {
+    const { text } = await generateText({
+      model: openrouter(process.env.OPENROUTER_MODEL ?? "openrouter/free"),
+      system:
+        "Translate the user's image description into a detailed English prompt for an image generator. Output only the prompt.",
+      prompt,
     });
-    if (!res.ok) return prompt;
-    const data = (await res.json()) as { choices?: { message?: { content?: string } }[] };
-    const translated = data.choices?.[0]?.message?.content?.trim();
-    return translated && translated.length > 0 ? translated : prompt;
+    return text.trim() || prompt;
   } catch {
     return prompt;
   }
 }
 
-/**
- * Generates an image via Pollinations (free, no key) on the server,
- * then returns it as a data URL so the browser never fetches it directly.
- */
+async function generateWithPollinations(prompt: string, width: number, height: number) {
+  const english = await translateToEnglish(prompt);
+  const seed = Math.floor(Math.random() * 1_000_000_000);
+  const url =
+    `https://image.pollinations.ai/prompt/${encodeURIComponent(english)}` +
+    `?width=${width}&height=${height}&nologo=true&seed=${seed}`;
+
+  const res = await fetch(url, { signal: AbortSignal.timeout(55_000) });
+  if (!res.ok) throw new Error(`Image service responded with status ${res.status}`);
+  const mediaType = res.headers.get("content-type") ?? "image/jpeg";
+  const base64 = Buffer.from(await res.arrayBuffer()).toString("base64");
+  return { mediaType, dataUrl: `data:${mediaType};base64,${base64}` };
+}
+
 export async function POST(req: Request) {
   const body = (await req.json()) as { prompt?: unknown; width?: unknown; height?: unknown };
 
-  const original = typeof body.prompt === "string" ? body.prompt.trim().slice(0, 1000) : "";
-  if (!original) {
+  const prompt = typeof body.prompt === "string" ? body.prompt.trim().slice(0, 1000) : "";
+  if (!prompt) {
     return Response.json({ error: "Prompt is required" }, { status: 400 });
   }
 
-  const prompt = await toEnglishPrompt(original);
   const width = Math.min(Math.max(Number(body.width) || 1024, 256), 1536);
   const height = Math.min(Math.max(Number(body.height) || 1024, 256), 1536);
-  const seed = Math.floor(Math.random() * 1_000_000_000);
-
-  const url =
-    `https://image.pollinations.ai/prompt/${encodeURIComponent(prompt)}` +
-    `?width=${width}&height=${height}&nologo=true&model=flux&seed=${seed}`;
 
   try {
-    const res = await fetch(url, { signal: AbortSignal.timeout(55_000) });
-    if (!res.ok) {
-      return Response.json(
-        { error: `Image service responded with status ${res.status}` },
-        { status: 502 },
-      );
-    }
-
-    const mediaType = res.headers.get("content-type") ?? "image/jpeg";
-    const base64 = Buffer.from(await res.arrayBuffer()).toString("base64");
-    return Response.json({
-      mediaType,
-      dataUrl: `data:${mediaType};base64,${base64}`,
-      prompt,
-    });
+    const result = process.env.GEMINI_API_KEY
+      ? await generateWithGemini(prompt, process.env.GEMINI_API_KEY)
+      : await generateWithPollinations(prompt, width, height);
+    return Response.json(result);
   } catch (err) {
     const message = err instanceof Error ? err.message : "Image generation failed";
     return Response.json({ error: message }, { status: 502 });
