@@ -1,0 +1,14 @@
+@import "tailwindcss";
+@plugin "@tailwindcss/typography";
+
+html,
+body {
+  height: 100%;
+}
+
+/* Keep code blocks readable regardless of text direction */
+pre,
+code {
+  direction: ltr;
+  text-align: left;
+}
