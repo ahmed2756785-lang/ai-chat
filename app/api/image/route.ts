@@ -1,12 +1,9 @@
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
 import { generateText } from "ai";
-import { InferenceClient } from "@huggingface/inference";
 
 export const maxDuration = 60;
 
-const HF_IMAGE_MODEL = "black-forest-labs/FLUX.1-dev";
-const HF_IMAGE_PROVIDER = "fal-ai" as const; // hf-inference no longer serves text-to-image
-const GEMINI_IMAGE_MODEL = "gemini-2.5-flash-image"; // "Nano Banana"
+type ImageResult = { mediaType: string; dataUrl: string };
 
 const openrouter = createOpenAICompatible({
   name: "openrouter",
@@ -14,9 +11,7 @@ const openrouter = createOpenAICompatible({
   apiKey: process.env.OPENROUTER_API_KEY,
 });
 
-type ImageResult = { mediaType: string; dataUrl: string };
-
-/** Translate the description to English: most free image models understand English best. */
+/** Translate the description to English: Pollinations understands English best. */
 async function toEnglish(prompt: string): Promise<string> {
   if (!process.env.OPENROUTER_API_KEY) return prompt;
   try {
@@ -32,63 +27,27 @@ async function toEnglish(prompt: string): Promise<string> {
   }
 }
 
-/** Hugging Face Inference Providers (routed through fal-ai): free monthly credits. */
-async function generateWithHuggingFace(prompt: string, token: string): Promise<ImageResult> {
-  const client = new InferenceClient(token);
-  const result: unknown = await client.textToImage({
-    provider: HF_IMAGE_PROVIDER,
-    model: HF_IMAGE_MODEL,
-    inputs: prompt,
-  });
-
-  // Depending on the provider the client returns a Blob or a URL string
-  let blob: Blob;
-  if (typeof result === "string") {
-    const res = await fetch(result, { signal: AbortSignal.timeout(55_000) });
-    if (!res.ok) throw new Error(`Image download failed with status ${res.status}`);
-    blob = await res.blob();
-  } else {
-    blob = result as Blob;
-  }
-
-  const mediaType = blob.type || "image/jpeg";
-  const base64 = Buffer.from(await blob.arrayBuffer()).toString("base64");
-  return { mediaType, dataUrl: `data:${mediaType};base64,${base64}` };
-}
-
-/** Nano Banana (Gemini image model): needs billing enabled on the Google project. */
-async function generateWithGemini(prompt: string, key: string): Promise<ImageResult> {
-  const res = await fetch(
-    `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_IMAGE_MODEL}:generateContent`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "x-goog-api-key": key },
-      body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }] }),
-      signal: AbortSignal.timeout(55_000),
-    },
-  );
-  const data = (await res.json()) as {
-    error?: { message?: string };
-    candidates?: { content?: { parts?: { inlineData?: { mimeType: string; data: string } }[] } }[];
-  };
-  if (!res.ok) throw new Error(data.error?.message ?? `Gemini error ${res.status}`);
-
-  const inline = data.candidates?.[0]?.content?.parts?.find((p) => p.inlineData)?.inlineData;
-  if (!inline) throw new Error("The model returned no image.");
-  return { mediaType: inline.mimeType, dataUrl: `data:${inline.mimeType};base64,${inline.data}` };
-}
-
-/** Pollinations (no key): last-resort fallback, may be unavailable at times. */
+/** Pollinations: free, no key. Retries a few times on temporary failures (503, 502, 429). */
 async function generateWithPollinations(prompt: string, width: number, height: number): Promise<ImageResult> {
-  const seed = Math.floor(Math.random() * 1_000_000_000);
-  const url =
-    `https://image.pollinations.ai/prompt/${encodeURIComponent(prompt)}` +
-    `?width=${width}&height=${height}&nologo=true&seed=${seed}`;
-  const res = await fetch(url, { signal: AbortSignal.timeout(55_000) });
-  if (!res.ok) throw new Error(`Image service responded with status ${res.status}`);
-  const mediaType = res.headers.get("content-type") ?? "image/jpeg";
-  const base64 = Buffer.from(await res.arrayBuffer()).toString("base64");
-  return { mediaType, dataUrl: `data:${mediaType};base64,${base64}` };
+  let lastStatus = 0;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    const seed = Math.floor(Math.random() * 1_000_000_000);
+    const url =
+      `https://image.pollinations.ai/prompt/${encodeURIComponent(prompt)}` +
+      `?width=${width}&height=${height}&nologo=true&seed=${seed}`;
+
+    const res = await fetch(url, { signal: AbortSignal.timeout(55_000) });
+    if (res.ok) {
+      const mediaType = res.headers.get("content-type") ?? "image/jpeg";
+      const base64 = Buffer.from(await res.arrayBuffer()).toString("base64");
+      return { mediaType, dataUrl: `data:${mediaType};base64,${base64}` };
+    }
+
+    lastStatus = res.status;
+    if (![429, 500, 502, 503, 504].includes(res.status)) break;
+    await new Promise((r) => setTimeout(r, 2000 * attempt));
+  }
+  throw new Error(`Image service responded with status ${lastStatus}, please try again.`);
 }
 
 export async function POST(req: Request) {
@@ -103,14 +62,7 @@ export async function POST(req: Request) {
   const height = Math.min(Math.max(Number(body.height) || 1024, 256), 1536);
 
   try {
-    let result: ImageResult;
-    if (process.env.HF_TOKEN) {
-      result = await generateWithHuggingFace(await toEnglish(prompt), process.env.HF_TOKEN);
-    } else if (process.env.GEMINI_API_KEY) {
-      result = await generateWithGemini(prompt, process.env.GEMINI_API_KEY);
-    } else {
-      result = await generateWithPollinations(await toEnglish(prompt), width, height);
-    }
+    const result = await generateWithPollinations(await toEnglish(prompt), width, height);
     return Response.json(result);
   } catch (err) {
     const message = err instanceof Error ? err.message : "Image generation failed";
