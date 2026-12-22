@@ -1,42 +1,39 @@
 export const maxDuration = 60;
 
-const MODEL = "gemini-2.5-flash-image";
-
+/**
+ * Generates an image via Pollinations (free, no key) on the server,
+ * then returns it as a data URL so the browser never has to fetch it directly.
+ */
 export async function POST(req: Request) {
-  const key = process.env.GEMINI_API_KEY;
-  if (!key) {
-    return Response.json({ error: "GEMINI_API_KEY is not set on the server." }, { status: 500 });
+  const body = (await req.json()) as { prompt?: unknown; width?: unknown; height?: unknown };
+
+  const prompt = typeof body.prompt === "string" ? body.prompt.trim().slice(0, 1000) : "";
+  if (!prompt) {
+    return Response.json({ error: "Prompt is required" }, { status: 400 });
   }
 
-  const { prompt } = await req.json();
+  const width = Math.min(Math.max(Number(body.width) || 1024, 256), 1536);
+  const height = Math.min(Math.max(Number(body.height) || 1024, 256), 1536);
+  const seed = Math.floor(Math.random() * 1_000_000_000);
 
-  const res = await fetch(
-    `https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:generateContent`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "x-goog-api-key": key },
-      body: JSON.stringify({ contents: [{ parts: [{ text: String(prompt) }] }] }),
-    },
-  );
+  const url =
+    `https://image.pollinations.ai/prompt/${encodeURIComponent(prompt)}` +
+    `?width=${width}&height=${height}&nologo=true&seed=${seed}`;
 
-  const data = await res.json();
-  if (!res.ok) {
-    return Response.json(
-      { error: data?.error?.message ?? "Image generation failed" },
-      { status: res.status },
-    );
+  try {
+    const res = await fetch(url, { signal: AbortSignal.timeout(55_000) });
+    if (!res.ok) {
+      return Response.json(
+        { error: `Image service responded with status ${res.status}` },
+        { status: 502 },
+      );
+    }
+
+    const mediaType = res.headers.get("content-type") ?? "image/jpeg";
+    const base64 = Buffer.from(await res.arrayBuffer()).toString("base64");
+    return Response.json({ mediaType, dataUrl: `data:${mediaType};base64,${base64}` });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : "Image generation failed";
+    return Response.json({ error: message }, { status: 502 });
   }
-
-  const parts: Array<{ inlineData?: { mimeType: string; data: string } }> =
-    data?.candidates?.[0]?.content?.parts ?? [];
-
-  const images = parts
-    .filter((p) => p.inlineData)
-    .map((p) => `data:${p.inlineData!.mimeType};base64,${p.inlineData!.data}`);
-
-  if (images.length === 0) {
-    return Response.json({ error: "The model returned no image." }, { status: 422 });
-  }
-
-  return Response.json({ images });
 }
