@@ -9,25 +9,28 @@ const openrouter = createOpenAICompatible({
   apiKey: process.env.OPENROUTER_API_KEY,
 });
 
-const MODEL = process.env.OPENROUTER_MODEL ?? "meta-llama/llama-3.3-70b-instruct:free";
+// Only these models can be chosen from the UI (prevents arbitrary model use)
+const ALLOWED_MODELS = ["openrouter/free", "meta-llama/llama-3.3-70b-instruct"];
+const DEFAULT_MODEL = process.env.OPENROUTER_MODEL ?? "openrouter/free";
 
-const SYSTEM_PROMPT = `You are a helpful, friendly AI assistant.
+const BASE_PROMPT = `You are a helpful, friendly AI assistant.
 Reply in the same language the user writes in (Arabic or English).
 Use Markdown for code blocks and lists when useful.`;
 
 export async function POST(req: Request) {
   if (!process.env.OPENROUTER_API_KEY) {
-    return Response.json(
-      { error: "OPENROUTER_API_KEY is not set on the server." },
-      { status: 500 },
-    );
+    return Response.json({ error: "OPENROUTER_API_KEY is not set on the server." }, { status: 500 });
   }
 
-  const { messages }: { messages: UIMessage[] } = await req.json();
+  const body = await req.json();
+  const messages: UIMessage[] = body.messages;
+  const modelId = ALLOWED_MODELS.includes(body.model) ? body.model : DEFAULT_MODEL;
+  const customPrompt = typeof body.systemPrompt === "string" ? body.systemPrompt.trim().slice(0, 2000) : "";
+  const system = [BASE_PROMPT, customPrompt].filter(Boolean).join("\n\n");
 
   const result = streamText({
-    model: openrouter(MODEL),
-    system: SYSTEM_PROMPT,
+    model: openrouter(modelId),
+    system,
     messages: convertToModelMessages(messages),
   });
 
