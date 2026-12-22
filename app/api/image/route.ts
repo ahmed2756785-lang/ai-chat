@@ -1,9 +1,11 @@
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
 import { generateText } from "ai";
+import { InferenceClient } from "@huggingface/inference";
 
 export const maxDuration = 60;
 
-const HF_IMAGE_MODEL = "black-forest-labs/FLUX.1-schnell"; // free tier with monthly quota
+const HF_IMAGE_MODEL = "black-forest-labs/FLUX.1-dev";
+const HF_IMAGE_PROVIDER = "fal-ai" as const; // hf-inference no longer serves text-to-image
 const GEMINI_IMAGE_MODEL = "gemini-2.5-flash-image"; // "Nano Banana"
 
 const openrouter = createOpenAICompatible({
@@ -30,20 +32,27 @@ async function toEnglish(prompt: string): Promise<string> {
   }
 }
 
-/** Hugging Face Inference (FLUX.1-schnell): free tier with a monthly quota. */
+/** Hugging Face Inference Providers (routed through fal-ai): free monthly credits. */
 async function generateWithHuggingFace(prompt: string, token: string): Promise<ImageResult> {
-  const res = await fetch(`https://router.huggingface.co/hf-inference/models/${HF_IMAGE_MODEL}`, {
-    method: "POST",
-    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", Accept: "image/jpeg" },
-    body: JSON.stringify({ inputs: prompt }),
-    signal: AbortSignal.timeout(55_000),
+  const client = new InferenceClient(token);
+  const result: unknown = await client.textToImage({
+    provider: HF_IMAGE_PROVIDER,
+    model: HF_IMAGE_MODEL,
+    inputs: prompt,
   });
-  if (!res.ok) {
-    const detail = await res.text();
-    throw new Error(`Hugging Face error ${res.status}: ${detail.slice(0, 300)}`);
+
+  // Depending on the provider the client returns a Blob or a URL string
+  let blob: Blob;
+  if (typeof result === "string") {
+    const res = await fetch(result, { signal: AbortSignal.timeout(55_000) });
+    if (!res.ok) throw new Error(`Image download failed with status ${res.status}`);
+    blob = await res.blob();
+  } else {
+    blob = result as Blob;
   }
-  const mediaType = res.headers.get("content-type") ?? "image/jpeg";
-  const base64 = Buffer.from(await res.arrayBuffer()).toString("base64");
+
+  const mediaType = blob.type || "image/jpeg";
+  const base64 = Buffer.from(await blob.arrayBuffer()).toString("base64");
   return { mediaType, dataUrl: `data:${mediaType};base64,${base64}` };
 }
 
