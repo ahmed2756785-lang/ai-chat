@@ -10,7 +10,12 @@ const SIZES = [
   { label: "9:16", w: 720, h: 1280 },
 ];
 
-type Item = { id: number; url: string; prompt: string };
+type Item = { id: number; url: string; prompt: string; w: number; h: number; failed?: boolean };
+
+function buildUrl(prompt: string, w: number, h: number, seed: number): string {
+  // Pollinations returns the image directly from this URL, with no API key
+  return `https://image.pollinations.ai/prompt/${encodeURIComponent(prompt)}?width=${w}&height=${h}&nologo=true&seed=${seed}`;
+}
 
 export default function ImagesPage() {
   const { settings } = useSettings();
@@ -25,10 +30,24 @@ export default function ImagesPage() {
     if (!text) return;
     const s = SIZES[sizeIdx];
     const seed = Date.now();
-    // Pollinations returns the image directly from this URL, with no API key
-    const url = `https://image.pollinations.ai/prompt/${encodeURIComponent(text)}?width=${s.w}&height=${s.h}&nologo=true&seed=${seed}`;
-    setItems((prev) => [{ id: seed, url, prompt: text }, ...prev]);
+    setItems((prev) => [
+      { id: seed, url: buildUrl(text, s.w, s.h, seed), prompt: text, w: s.w, h: s.h },
+      ...prev,
+    ]);
     setPrompt("");
+  }
+
+  function markFailed(id: number) {
+    setItems((prev) => prev.map((it) => (it.id === id ? { ...it, failed: true } : it)));
+  }
+
+  function retry(item: Item) {
+    const seed = Date.now();
+    setItems((prev) =>
+      prev.map((it) =>
+        it.id === item.id ? { ...it, url: buildUrl(it.prompt, it.w, it.h, seed), failed: false } : it,
+      ),
+    );
   }
 
   return (
@@ -79,8 +98,27 @@ export default function ImagesPage() {
           <div className="grid gap-4 sm:grid-cols-2">
             {items.map((item) => (
               <figure key={item.id} className="overflow-hidden rounded-2xl border border-white/10 bg-white/[0.03]">
-                {/* eslint-disable-next-line @next/next/no-img-element */}
-                <img src={item.url} alt={item.prompt} loading="lazy" className="w-full bg-zinc-900 object-cover" />
+                {item.failed ? (
+                  <div className="flex aspect-square flex-col items-center justify-center gap-3 bg-zinc-900 p-4 text-center text-sm text-amber-300">
+                    <span>{lang === "ar" ? "تعذر توليد الصورة من الخدمة المجانية. جرّب مرة أخرى بعد قليل أو بوصف مختلف." : "The free service could not generate this image. Try again shortly or use a different prompt."}</span>
+                    <button
+                      type="button"
+                      onClick={() => retry(item)}
+                      className="rounded-lg border border-white/10 px-3 py-1 text-xs text-zinc-200 hover:bg-white/5"
+                    >
+                      {lang === "ar" ? "إعادة المحاولة" : "Retry"}
+                    </button>
+                  </div>
+                ) : (
+                  /* eslint-disable-next-line @next/next/no-img-element */
+                  <img
+                    src={item.url}
+                    alt={item.prompt}
+                    loading="lazy"
+                    className="w-full bg-zinc-900 object-cover"
+                    onError={() => markFailed(item.id)}
+                  />
+                )}
                 <figcaption className="flex items-center justify-between gap-3 p-3 text-sm">
                   <span className="line-clamp-2 text-zinc-300">{item.prompt}</span>
                   <a
